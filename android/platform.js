@@ -23,6 +23,7 @@ const DESKTOP_ONLY_PLUGINS = new Set([
 
 const ANDROID_PORTED_PLUGINS = new Set([
   'api-server',
+  'background-playback',
   'crossfade',
   'do-not-track',
   'downloader',
@@ -121,7 +122,15 @@ function saveConfig() {
 }
 
 function getMergedPluginConfig(id) {
-  const defaults = pluginStubs[id]?.config ?? pluginDefs[id]?.config ?? { enabled: false };
+  const defaults =
+    id === 'background-playback'
+      ? {
+          enabled: true,
+          wakeLock: true,
+          mediaNotification: true,
+          pauseOnAudioFocusLoss: true,
+        }
+      : (pluginStubs[id]?.config ?? pluginDefs[id]?.config ?? { enabled: false });
   const saved = configState.plugins[id] ?? {};
   return deepmerge(defaults, saved);
 }
@@ -140,6 +149,17 @@ function syncNativePluginStates(changedId = null) {
     const api = getMergedPluginConfig('api-server');
     const port = Number(api?.port) || 26538;
     bridge.setApiServer?.(Boolean(api?.enabled), port);
+  }
+  if (!changedId || changedId === 'background-playback') {
+    const bg = getMergedPluginConfig('background-playback');
+    const enabled = bg?.enabled !== false;
+    bridge.setBackgroundPlayback?.(
+      enabled,
+      bg?.wakeLock !== false,
+      bg?.mediaNotification !== false,
+      bg?.pauseOnAudioFocusLoss !== false,
+    );
+    setBackgroundVisibilitySpoof(enabled);
   }
 }
 
@@ -221,6 +241,50 @@ function handleSendSideEffects(channel, args) {
     }
     return;
   }
+}
+
+let visibilitySpoofInstalled = false;
+let visibilitySpoofEnabled = true;
+
+function setBackgroundVisibilitySpoof(enabled) {
+  visibilitySpoofEnabled = Boolean(enabled);
+  if (visibilitySpoofInstalled) return;
+  visibilitySpoofInstalled = true;
+
+  try {
+    const origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      get: () => (visibilitySpoofEnabled ? false : Boolean(origHidden?.get?.call(document))),
+    });
+  } catch {
+    // ignore
+  }
+
+  try {
+    const origState = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => (visibilitySpoofEnabled ? 'visible' : (origState?.get?.call(document) ?? 'visible')),
+    });
+  } catch {
+    // ignore
+  }
+
+  window.addEventListener(
+    'visibilitychange',
+    (e) => {
+      if (visibilitySpoofEnabled) e.stopImmediatePropagation();
+    },
+    true,
+  );
+  document.addEventListener(
+    'visibilitychange',
+    (e) => {
+      if (visibilitySpoofEnabled) e.stopImmediatePropagation();
+    },
+    true,
+  );
 }
 
 let adBlockerInstalled = false;
@@ -930,12 +994,27 @@ function getPluginList() {
   const ids = new Set([
     ...Object.keys(pluginStubs),
     ...Object.keys(pluginDefs),
+    'background-playback',
   ]);
   const loaded = getLoadedPluginsFn?.() ?? {};
   return [...ids]
     .filter((id) => !DESKTOP_ONLY_PLUGINS.has(id))
     .sort((a, b) => a.localeCompare(b))
     .map((id) => {
+      if (id === 'background-playback') {
+        return {
+          id,
+          name: 'Lecture en arrière-plan',
+          description:
+            'Continue la lecture audio écran éteint ou app en arrière-plan (WakeLock, notification média et gestion AudioFocus).',
+          contexts: ['android'],
+          restartNeeded: false,
+          enabled: getMergedPluginConfig(id).enabled !== false,
+          loaded: true,
+          config: getMergedPluginConfig(id),
+          status: { label: 'Android natif', cls: 'badge-android' },
+        };
+      }
       const stub = pluginStubs[id] ?? pluginDefs[id] ?? {};
       const contexts = Array.isArray(stub.contexts) ? stub.contexts : [];
       const enabled = window.mainConfig.plugins.isEnabled(id);

@@ -103,6 +103,39 @@ class MainActivity : Activity() {
     @Volatile
     private var doNotTrackEnabled = false
 
+    @Volatile
+    private var backgroundPlaybackEnabled = true
+
+    @Volatile
+    private var backgroundWakeLock = true
+
+    @Volatile
+    private var backgroundNotification = true
+
+    @Volatile
+    private var backgroundAudioFocus = true
+
+    private var pausedByAudioFocus = false
+    private var audioManager: AudioManager? = null
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (!backgroundAudioFocus) return@OnAudioFocusChangeListener
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS -> {
+                pausedByAudioFocus = true
+                runOnUiThread {
+                    webView.evaluateJavascript("window.__pearEmit && window.__pearEmit('peard:pause');", null)
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (pausedByAudioFocus) {
+                    pausedByAudioFocus = false
+                    runOnUiThread {
+                        webView.evaluateJavascript("window.__pearEmit && window.__pearEmit('peard:play');", null)
+                    }
+                }
+            }
+        }
+    }
 
     @Volatile
     private var latestSongStateJson = "{}"
@@ -115,6 +148,7 @@ class MainActivity : Activity() {
 
         WebView.setWebContentsDebuggingEnabled(true)
         requestNotificationPermissionIfNeeded()
+        audioManager = getSystemService(AUDIO_SERVICE) as? AudioManager
 
         apiServer = LocalApiServer(
             getStateJson = { latestSongStateJson },
@@ -436,6 +470,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         PlaybackService.commandListener = null
         apiServer.stop()
+        @Suppress("DEPRECATION")
+        audioManager?.abandonAudioFocus(audioFocusListener)
         CookieManager.getInstance().flush()
         super.onDestroy()
     }
@@ -499,7 +535,11 @@ class MainActivity : Activity() {
 
     private inner class BackgroundWebView(context: Context) : WebView(context) {
         override fun onWindowVisibilityChanged(visibility: Int) {
-            super.onWindowVisibilityChanged(visibility)
+            if (backgroundPlaybackEnabled) {
+                super.onWindowVisibilityChanged(View.VISIBLE)
+            } else {
+                super.onWindowVisibilityChanged(visibility)
+            }
         }
     }
 
@@ -522,6 +562,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun updateMediaState(json: String) {
             latestSongStateJson = json
+            if (!backgroundPlaybackEnabled) return
             try {
                 val obj = JSONObject(json)
                 val isPaused = obj.optBoolean("isPaused", true)
@@ -537,8 +578,10 @@ class MainActivity : Activity() {
                     putExtra(PlaybackService.EXTRA_IS_PAUSED, isPaused)
                     putExtra(PlaybackService.EXTRA_DURATION, obj.optLong("duration", 0L))
                     putExtra(PlaybackService.EXTRA_POSITION, obj.optLong("position", 0L))
+                    putExtra(PlaybackService.EXTRA_USE_WAKELOCK, backgroundWakeLock)
+                    putExtra(PlaybackService.EXTRA_SHOW_NOTIFICATION, backgroundNotification)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && backgroundNotification) {
                     startForegroundService(intent)
                 } else {
                     startService(intent)
@@ -548,6 +591,27 @@ class MainActivity : Activity() {
             }
         }
 
+        @JavascriptInterface
+        fun setBackgroundPlayback(
+            enabled: Boolean,
+            wakeLock: Boolean,
+            showNotification: Boolean,
+            audioFocus: Boolean
+        ) {
+            backgroundPlaybackEnabled = enabled
+            backgroundWakeLock = wakeLock
+            backgroundNotification = showNotification
+            backgroundAudioFocus = audioFocus
+            Log.i(TAG, "background-playback enabled=$enabled wakeLock=$wakeLock notif=$showNotification focus=$audioFocus")
+            if (!enabled) {
+                val stopIntent = Intent(this@MainActivity, PlaybackService::class.java).apply {
+                    action = PlaybackService.ACTION_STOP
+                }
+                startService(stopIntent)
+            } else if (latestSongStateJson != "{}") {
+                updateMediaState(latestSongStateJson)
+            }
+        }
 
         @JavascriptInterface
         fun notify(title: String, body: String) {
