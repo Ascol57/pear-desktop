@@ -119,9 +119,12 @@ class PlaybackService : Service() {
                     useWakeLock = intent.getBooleanExtra(EXTRA_USE_WAKELOCK, useWakeLock)
                     showNotification = intent.getBooleanExtra(EXTRA_SHOW_NOTIFICATION, showNotification)
 
-                    if (newArt.isNotBlank() && newArt != currentArtworkUrl) {
+                    if (newArt != currentArtworkUrl) {
+                        currentArtworkBitmap = null
                         currentArtworkUrl = newArt
-                        fetchArtwork(newArt)
+                        if (newArt.isNotBlank()) {
+                            fetchArtwork(newArt)
+                        }
                     }
                 }
                 updateMediaSession()
@@ -147,10 +150,8 @@ class PlaybackService : Service() {
                 if (bmp != null && url == currentArtworkUrl) {
                     currentArtworkBitmap = bmp
                     updateMediaSession()
-                    if (showNotification) {
-                        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                        nm.notify(NOTIFICATION_ID, buildNotification())
-                    }
+                    val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification())
                 }
             } catch (_: Exception) {
             }

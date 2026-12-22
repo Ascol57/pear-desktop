@@ -98,7 +98,20 @@ function androidBackendStubs() {
             export default { onMainLoad, onConfigChange, downloadSong, downloadPlaylist };
           `;
         }
-        if (key === 'notifications-main' || key === 'notifications-utils' || key === 'scrobbler-main' || key === 'discord-main' || key === 'pip-main' || key === 'shortcuts-main' || key === 'in-app-menu-main' || key === 'api-server-backend' || key === 'auth-proxy-backend' || key === 'song-info') {
+        if (key === 'scrobbler-main') {
+          return `
+            export const onMainLoad = () => {};
+            export const onConfigChange = () => {};
+            export const backend = {
+              toggleScrobblers: () => {},
+              init: () => {},
+              register: () => {},
+              unregister: () => {},
+            };
+            export default { onMainLoad, onConfigChange, backend };
+          `;
+        }
+        if (key === 'notifications-main' || key === 'notifications-utils' || key === 'discord-main' || key === 'pip-main' || key === 'shortcuts-main' || key === 'in-app-menu-main' || key === 'api-server-backend' || key === 'auth-proxy-backend' || key === 'song-info') {
           return `
             export const onMainLoad = () => {};
             export const onConfigChange = () => {};
@@ -259,7 +272,7 @@ export default defineConfig({
       fileName: () => 'pear.js',
       cssFileName: 'pear',
     },
-    outDir: resolve('../pear-android/app/src/main/assets/desktop'),
+    outDir: resolve('pear-android/app/src/main/assets/desktop'),
     emptyOutDir: true,
   },
 });

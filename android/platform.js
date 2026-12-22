@@ -1,4 +1,6 @@
-import { deepmerge } from 'deepmerge-ts';
+import { deepmergeCustom } from 'deepmerge-ts';
+
+const mergeConfig = deepmergeCustom({ mergeArrays: false });
 
 const DEFAULT_CONFIG = {
   options: {
@@ -45,6 +47,7 @@ let configState = structuredClone(DEFAULT_CONFIG);
 let lastSongInfo = null;
 let lastNotifiedVideoId = '';
 let lastScrobbledVideoId = '';
+let trackEndedPendingRestart = false;
 let lastMediaSignature = '';
 let lastSponsorBlockVideoId = '';
 let modalOpen = false;
@@ -90,7 +93,7 @@ function loadConfig() {
     const raw = bridge?.getConfigJson?.() ?? localStorage.getItem('pear-android-config');
     if (raw) {
       const parsed = JSON.parse(raw);
-      configState = deepmerge(DEFAULT_CONFIG, parsed);
+      configState = mergeConfig(DEFAULT_CONFIG, parsed);
     }
   } catch (err) {
     console.error('[PearAndroid] Failed to load config:', err);
@@ -132,7 +135,7 @@ function getMergedPluginConfig(id) {
         }
       : (pluginStubs[id]?.config ?? pluginDefs[id]?.config ?? { enabled: false });
   const saved = configState.plugins[id] ?? {};
-  return deepmerge(defaults, saved);
+  return mergeConfig(defaults, saved);
 }
 
 function syncNativePluginStates(changedId = null) {
@@ -147,8 +150,31 @@ function syncNativePluginStates(changedId = null) {
   }
   if (!changedId || changedId === 'api-server') {
     const api = getMergedPluginConfig('api-server');
-    const port = Number(api?.port) || 26538;
-    bridge.setApiServer?.(Boolean(api?.enabled), port);
+    const hasSuppliedPort =
+      api?.port !== undefined &&
+      api?.port !== null &&
+      String(api.port).trim() !== '';
+    const rawPort = Number(api?.port);
+    const port =
+      Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+        ? rawPort
+        : 26538;
+    const enabled = Boolean(api?.enabled);
+    if (enabled && hasSuppliedPort && port !== rawPort) {
+      showToast?.(`API Android : port hors plage (1024–65535), utilisation de ${port}.`);
+    }
+    const host = String(api?.hostname || '127.0.0.1').trim();
+    if (enabled && host && host !== '127.0.0.1' && host !== 'localhost') {
+      showToast?.('API Android : écoute limitée à 127.0.0.1 (loopback uniquement).');
+    }
+    const strategy = api?.authStrategy;
+    const requireAuth = strategy !== 'NONE';
+    const token = requireAuth ? String(api?.authToken || api?.secret || '') : '';
+    if (bridge.setApiServerWithAuth) {
+      bridge.setApiServerWithAuth(enabled, port, token, requireAuth);
+    } else {
+      bridge.setApiServer?.(enabled, port);
+    }
   }
   if (!changedId || changedId === 'background-playback') {
     const bg = getMergedPluginConfig('background-playback');
@@ -180,6 +206,31 @@ function emitLocal(channel, ...args) {
   emitIpc(channel, ...args);
 }
 
+function playerResponseToSongInfo(data) {
+  const details = data?.videoDetails;
+  if (!details || !details.videoId) return null;
+  const thumbs = details.thumbnail?.thumbnails;
+  const imageSrc =
+    Array.isArray(thumbs) && thumbs.length > 0
+      ? thumbs[thumbs.length - 1]?.url || ''
+      : '';
+  const video = document.querySelector('video');
+  const songDuration = Number(details.lengthSeconds) || (Number.isFinite(video?.duration) ? video.duration : 0);
+  const elapsedSeconds = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
+  return {
+    videoId: String(details.videoId),
+    title: String(details.title || ''),
+    artist: String(details.author || ''),
+    album: details.album ? String(details.album) : '',
+    imageSrc,
+    songDuration,
+    elapsedSeconds,
+    mediaType: details.musicVideoType ? String(details.musicVideoType) : '',
+    isPaused: video ? video.paused : false,
+    url: `https://music.youtube.com/watch?v=${encodeURIComponent(details.videoId)}`,
+  };
+}
+
 function handleSendSideEffects(channel, args) {
   if (channel === 'peard:update-song-info') {
     const info = args[0];
@@ -202,17 +253,38 @@ function handleSendSideEffects(channel, args) {
     return;
   }
   if (channel === 'peard:video-src-changed') {
-    const videoId = args[0]?.videoDetails?.videoId;
-    if (videoId && videoId !== lastSponsorBlockVideoId) {
-      lastSponsorBlockVideoId = videoId;
-      maybeFetchSponsorBlock(videoId);
+    const normalized = playerResponseToSongInfo(args[0]);
+    if (normalized) {
+      const prevVideoId = lastSongInfo?.videoId;
+      lastSongInfo = { ...normalized };
+      window.__pearLastSongInfo = lastSongInfo;
+      emitLocal('peard:update-song-info', lastSongInfo);
+      pushMediaState(true);
+      if (normalized.videoId !== lastSponsorBlockVideoId) {
+        lastSponsorBlockVideoId = normalized.videoId;
+        maybeFetchSponsorBlock(normalized.videoId);
+      }
+      // Reset scrobble suppression for each new playthrough (including repeat-one)
+      lastScrobbledVideoId = '';
+      trackEndedPendingRestart = false;
+      if (normalized.videoId !== prevVideoId) {
+        maybeSendSongNotification(lastSongInfo);
+        maybeScrobbleListenBrainz(lastSongInfo, 'playing_now');
+      }
+      maybeForwardTunaObs(lastSongInfo);
+      maybeForwardLumiaStream(lastSongInfo);
     }
     return;
   }
   if (channel === 'peard:time-changed' && lastSongInfo) {
     const elapsed = Number(args[0]) || 0;
-    lastSongInfo.elapsedSeconds = elapsed;
     const duration = Number(lastSongInfo.songDuration) || 0;
+    lastSongInfo.elapsedSeconds = elapsed;
+    if (trackEndedPendingRestart && elapsed <= 2) {
+      // Genuine restart after track ended (cannot be triggered by late post-end progress or backward seeks)
+      trackEndedPendingRestart = false;
+      lastScrobbledVideoId = '';
+    }
     if (
       lastSongInfo.videoId &&
       lastSongInfo.videoId !== lastScrobbledVideoId &&
@@ -226,6 +298,7 @@ function handleSendSideEffects(channel, args) {
   }
   if (channel === 'peard:player-api-loaded') {
     getBridge()?.onPlayerReady?.();
+    emitLocal('peard:setup-time-changed-listener');
     attachVideoMediaBridge();
     syncNativePluginStates();
     return;
@@ -290,6 +363,7 @@ function setBackgroundVisibilitySpoof(enabled) {
 let adBlockerInstalled = false;
 let adBlockerEnabled = false;
 let adBlockerTimer = null;
+let mutedByAdSkip = false;
 
 function stripAdFields(data) {
   if (!data || typeof data !== 'object') return data;
@@ -324,6 +398,12 @@ function setAndroidAdBlockerEnabled(enabled) {
     style.remove();
   }
 
+  if (!adBlockerEnabled && mutedByAdSkip) {
+    const video = document.querySelector('#movie_player video');
+    if (video) video.muted = false;
+    mutedByAdSkip = false;
+  }
+
   if (adBlockerEnabled && !adBlockerInstalled) {
     adBlockerInstalled = true;
     const origFetch = window.fetch;
@@ -354,7 +434,6 @@ function setAndroidAdBlockerEnabled(enabled) {
   }
 
   if (adBlockerEnabled && !adBlockerTimer) {
-    let mutedByAdSkip = false;
     adBlockerTimer = setInterval(() => {
       if (!adBlockerEnabled) return;
       const player = document.querySelector('#movie_player');
@@ -401,6 +480,16 @@ async function maybeScrobbleListenBrainz(info, listenType) {
   const token = lb?.token || cfg?.listenbrainzToken;
   if (!lb?.enabled || !token || !info?.title || !info?.artist) return;
 
+  // Respect user's scrobbleOtherMedia preference (exclude non-music media when false)
+  if (!cfg.scrobbleOtherMedia && info.mediaType) {
+    const isMusic =
+      info.mediaType === 'MUSIC_VIDEO_TYPE_ATV' ||
+      info.mediaType === 'MUSIC_VIDEO_TYPE_OMV' ||
+      info.mediaType === 'Audio' ||
+      info.mediaType === 'OriginalMusicVideo';
+    if (!isMusic) return;
+  }
+
   const trackMetadata = {
     artist_name: String(info.artist),
     track_name: String(info.title),
@@ -420,7 +509,11 @@ async function maybeScrobbleListenBrainz(info, listenType) {
         };
 
   try {
-    await fetch(`${(lb.apiRoot || 'https://api.listenbrainz.org').replace(/\/+$/, '')}/1/submit-listens`, {
+    const apiRoot = (lb.apiRoot || 'https://api.listenbrainz.org/1/').replace(/\/+$/, '');
+    const submitUrl = apiRoot.endsWith('/1')
+      ? `${apiRoot}/submit-listens`
+      : `${apiRoot}/1/submit-listens`;
+    await fetch(submitUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -493,13 +586,15 @@ function pushMediaState(force = false) {
 
   if (!title && !artist) return;
 
-  const signature = `${title}|${artist}|${artwork}|${isPaused}|${Math.round(duration)}`;
+  const videoId = lastSongInfo?.videoId || '';
+  const signature = `${videoId}|${title}|${artist}|${artwork}|${isPaused}|${Math.round(duration)}|${Math.floor(position)}`;
   if (!force && signature === lastMediaSignature) return;
   lastMediaSignature = signature;
 
   try {
     bridge.updateMediaState(
       JSON.stringify({
+        videoId,
         title,
         artist,
         album,
@@ -528,6 +623,10 @@ function attachVideoMediaBridge() {
   video.addEventListener('emptied', () => {
     lastMediaSignature = '';
   }, { passive: true });
+  video.addEventListener('ended', () => {
+    // Wait for playback to actually restart near 0s before clearing scrobble suppression
+    trackEndedPendingRestart = true;
+  }, { passive: true });
   video.addEventListener('seeked', () => pushMediaState(true), { passive: true });
   setInterval(() => {
     if (!video.paused) pushMediaState(false);
@@ -548,7 +647,7 @@ async function maybeFetchSponsorBlock(videoId) {
   try {
     const resp = await fetch(url, { method: 'GET' });
     if (resp.status !== 200) {
-      emitLocal('sponsorblock-skip', []);
+      if (videoId === lastSponsorBlockVideoId) emitLocal('sponsorblock-skip', []);
       return;
     }
     const data = await resp.json();
@@ -558,7 +657,7 @@ async function maybeFetchSponsorBlock(videoId) {
           .filter((seg) => Array.isArray(seg) && seg.length === 2)
           .sort((a, b) => a[0] - b[0])
       : [];
-    emitLocal('sponsorblock-skip', segments);
+    if (videoId === lastSponsorBlockVideoId) emitLocal('sponsorblock-skip', segments);
   } catch (err) {
     console.warn('[PearAndroid] SponsorBlock fetch failed:', err);
   }
@@ -609,6 +708,9 @@ function showInputModal({ title, label, fields }) {
       input.type = f.type || 'text';
       input.value = f.value ?? '';
       input.placeholder = f.placeholder || '';
+      if (f.min !== undefined) input.min = String(f.min);
+      if (f.max !== undefined) input.max = String(f.max);
+      if (f.step !== undefined) input.step = String(f.step);
       input.autocapitalize = 'off';
       input.autocomplete = 'off';
       input.spellcheck = false;
@@ -664,7 +766,7 @@ function showInputModal({ title, label, fields }) {
 function registerDefaultHandlers() {
   ipcHandlers.set('peard:get-config', async (id) => getMergedPluginConfig(id));
   ipcHandlers.set('peard:set-config', async (id, newConfig) => {
-    const merged = deepmerge(getMergedPluginConfig(id), newConfig ?? {});
+    const merged = mergeConfig(getMergedPluginConfig(id), newConfig ?? {});
     configState.plugins[id] = merged;
     saveConfig();
     syncNativePluginStates(id);
@@ -708,10 +810,14 @@ function registerDefaultHandlers() {
   ipcHandlers.set('download-song', async (url) => {
     const bridge = getBridge();
     const video = document.querySelector('video');
-    const targetUrl = typeof url === 'string' && url.startsWith('http') ? url : video?.currentSrc;
-    if (bridge?.downloadUrl && targetUrl && targetUrl.startsWith('http')) {
+    const candidate = typeof url === 'string' && url.startsWith('http') ? url : video?.currentSrc;
+    const isDirectMedia =
+      typeof candidate === 'string' &&
+      /^https?:\/\//i.test(candidate) &&
+      (candidate.includes('googlevideo.com/videoplayback') || /\.(mp4|m4a|webm|mp3|opus)(\?|$)/i.test(candidate));
+    if (bridge?.downloadUrl && isDirectMedia) {
       const safeTitle = (lastSongInfo?.title || 'pear-track').replace(/[^\w\- ]+/g, '').trim() || 'pear-track';
-      bridge.downloadUrl(targetUrl, `${safeTitle}.mp4`);
+      bridge.downloadUrl(candidate, `${safeTitle}.mp4`);
       return;
     }
     showToast('Flux protégé/blob : téléchargement direct impossible sur Android.');
@@ -775,7 +881,7 @@ function installGlobals() {
       getPlugins: () => ({ ...configState.plugins }),
       getOptions: (id) => getMergedPluginConfig(id),
       setOptions: (id, opts) => {
-        const merged = deepmerge(getMergedPluginConfig(id), opts ?? {});
+        const merged = mergeConfig(getMergedPluginConfig(id), opts ?? {});
         configState.plugins[id] = merged;
         saveConfig();
         syncNativePluginStates(id);
@@ -954,12 +1060,43 @@ function showCustomPrompt(options = {}) {
       okBtn.addEventListener('click', () => close(select.value));
     });
   }
+  if (type === 'counter') {
+    const min = options.counterOptions?.minimum;
+    const max = options.counterOptions?.maximum;
+    return showInputModal({
+      title: options.title || 'Pear Desktop',
+      label: options.label || '',
+      fields: [
+        {
+          type: 'number',
+          value: options.value ?? '',
+          placeholder: options.inputAttrs?.placeholder || '',
+          min,
+          max,
+          step: options.counterOptions?.step,
+        },
+      ],
+    }).then((raw) => {
+      if (raw === null) return null;
+      const num = Number(raw);
+      if (!Number.isFinite(num)) return null;
+      if (typeof min === 'number' && num < min) {
+        showToast(`Valeur minimale : ${min}`);
+        return null;
+      }
+      if (typeof max === 'number' && num > max) {
+        showToast(`Valeur maximale : ${max}`);
+        return null;
+      }
+      return num;
+    });
+  }
   return showInputModal({
     title: options.title || 'Pear Desktop',
     label: options.label || '',
     fields: [
       {
-        type: options.inputAttrs?.type || (type === 'counter' ? 'number' : 'text'),
+        type: options.inputAttrs?.type || 'text',
         value: options.value ?? '',
         placeholder: options.inputAttrs?.placeholder || '',
       },
@@ -1368,7 +1505,7 @@ function createMenuContext(id, refreshFn) {
   return {
     getConfig: async () => getMergedPluginConfig(id),
     setConfig: async (newConfig) => {
-      const merged = deepmerge(getMergedPluginConfig(id), newConfig ?? {});
+      const merged = mergeConfig(getMergedPluginConfig(id), newConfig ?? {});
       configState.plugins[id] = merged;
       saveConfig();
       syncNativePluginStates(id);
@@ -1466,15 +1603,20 @@ function buildOptionsEditor(plugin, refreshPanel) {
   const panel = document.createElement('div');
   panel.className = 'pear-cfg-panel';
 
-  const def = pluginDefs[plugin.id];
-  if (typeof def?.menu === 'function') {
+  const menuFn =
+    typeof pluginDefs[plugin.id]?.menu === 'function'
+      ? pluginDefs[plugin.id].menu
+      : typeof pluginStubs[plugin.id]?.menu === 'function'
+        ? pluginStubs[plugin.id].menu
+        : null;
+  if (menuFn) {
     const loading = document.createElement('div');
     loading.className = 'pear-plugin-desc';
     loading.textContent = 'Chargement du menu Desktop…';
     panel.appendChild(loading);
 
     const ctx = createMenuContext(plugin.id, refreshPanel);
-    Promise.resolve(def.menu(ctx))
+    Promise.resolve(menuFn(ctx))
       .then((menuItems) => {
         panel.innerHTML = '';
         if (Array.isArray(menuItems) && menuItems.length > 0) {
