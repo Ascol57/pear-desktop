@@ -1,0 +1,178 @@
+name: Fork Global Release (Android, Linux, Windows, macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Nom du tag de release (ex: v3.12.1-custom.1)'
+        required: true
+        type: string
+        default: 'v3.12.1-custom.1'
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    if: github.repository == 'Ascol57/pear-desktop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Android Vite bundle
+        run: pnpm exec vite build --config android/vite.config.mts
+      - name: Assemble Android debug APK
+        run: gradle -p pear-android assembleDebug --no-daemon
+      - name: Rename APK for release
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p release-assets
+          cp pear-android/app/build/outputs/apk/debug/app-debug.apk "release-assets/pear-desktop-android-${REL_TAG}.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-android
+          path: release-assets/*
+
+  linux:
+    if: github.repository == 'Ascol57/pear-desktop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Desktop
+        run: pnpm build
+      - name: Package Linux (AppImage, deb)
+        run: pnpm electron-builder --linux AppImage deb -p never
+      - name: Collect assets
+        run: |
+          mkdir -p release-assets
+          cp pack/*.AppImage pack/*.deb release-assets/ 2>/dev/null || true
+          ls -la release-assets/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-linux
+          path: release-assets/*
+
+  windows:
+    if: github.repository == 'Ascol57/pear-desktop'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Desktop
+        run: pnpm build
+      - name: Package Windows (NSIS)
+        run: pnpm electron-builder --win nsis -p never
+      - name: Collect assets
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp pack/*.exe release-assets/ 2>/dev/null || true
+          ls -la release-assets/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-windows
+          path: release-assets/*
+
+  macos:
+    if: github.repository == 'Ascol57/pear-desktop'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Desktop
+        run: pnpm build
+      - name: Package macOS (dmg)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: pnpm electron-builder --mac dmg -p never
+      - name: Collect assets
+        run: |
+          mkdir -p release-assets
+          cp pack/*.dmg release-assets/ 2>/dev/null || true
+          ls -la release-assets/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-macos
+          path: release-assets/*
+
+  publish-release:
+    if: always() && github.repository == 'Ascol57/pear-desktop'
+    needs: [android, linux, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          path: release-assets
+          merge-multiple: true
+      - name: List collected release assets
+        run: ls -lh release-assets/ || true
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ ! -d release-assets ] || [ -z "$(ls -A release-assets)" ]; then
+            echo "Aucun artifact produit."
+            exit 1
+          fi
+          NOTES="## Pear Desktop — Release globale (${REL_TAG})
+
+          Inclut les 3 modules personnalisés :
+          - **Android** (\`feat/android\`) : port WebView réutilisant Pear Desktop, vrais menus \`plugin.menu()\`, \`LocalApiServer\`, \`do-not-track\` + skip pubs, connexion Google, SponsorBlock, ListenBrainz.
+          - **Music Together** (\`feat/music-together\`) : TURN personnalisé, préchargement synchronisé (\`prepareId\`), blocage autoplay, téléportation vidéo, \`PRELOAD_NEXT\`, rattrapage retardataires.
+          - **Lecture en arrière-plan** (\`feat/background-playback\`) : plugin natif Android (\`wakeLock\`, \`mediaNotification\`, \`pauseOnAudioFocusLoss\`, spoof \`visibilitychange\`)."
+
+          if gh release view "${REL_TAG}" >/dev/null 2>&1; then
+            gh release upload "${REL_TAG}" release-assets/* --clobber
+          else
+            gh release create "${REL_TAG}" release-assets/* \
+              --title "Pear Desktop ${REL_TAG}" \
+              --notes "${NOTES}"
+          fi
