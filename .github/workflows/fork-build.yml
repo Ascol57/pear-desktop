@@ -1,0 +1,105 @@
+name: Fork Build (Desktop & Android)
+
+on:
+  push:
+    branches:
+      - master
+      - feat/music-together
+      - feat/android
+      - feat/background-playback
+  pull_request:
+    branches:
+      - master
+      - feat/android
+  workflow_dispatch:
+
+jobs:
+  music-together-tests:
+    if: github.repository == 'Ascol57/pear-desktop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Run Music Together unit tests (if present)
+        run: |
+          if [ -f tests/preload-sync.test.js ]; then
+            node --test tests/preload-sync.test.js tests/turn.test.js tests/guest.test.js
+          else
+            echo "Pas de tests Music Together sur cette branche."
+          fi
+
+  build-desktop:
+    if: github.repository == 'Ascol57/pear-desktop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Pear Desktop
+        run: pnpm build
+
+  build-android:
+    if: github.repository == 'Ascol57/pear-desktop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check if Android module exists on branch
+        id: check
+        run: |
+          if [ -f android/vite.config.mts ] && [ -f pear-android/settings.gradle.kts ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: pnpm/action-setup@v4
+        if: steps.check.outputs.present == 'true'
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.present == 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        if: steps.check.outputs.present == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.check.outputs.present == 'true'
+        with:
+          gradle-version: '8.14.3'
+      - name: Install dependencies
+        if: steps.check.outputs.present == 'true'
+        run: pnpm install --frozen-lockfile
+      - name: Build Android Vite bundle
+        if: steps.check.outputs.present == 'true'
+        run: |
+          pnpm exec vite build --config android/vite.config.mts
+          if [ -d ../pear-android/app/src/main/assets/desktop ]; then
+            mkdir -p pear-android/app/src/main/assets
+            cp -r ../pear-android/app/src/main/assets/desktop pear-android/app/src/main/assets/desktop
+          fi
+      - name: Assemble Android debug APK
+        if: steps.check.outputs.present == 'true'
+        run: gradle -p pear-android assembleDebug --no-daemon
+      - name: Upload debug APK
+        if: steps.check.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pear-android-debug-${{ github.ref_name }}
+          path: pear-android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14

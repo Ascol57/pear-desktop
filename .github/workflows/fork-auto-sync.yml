@@ -1,0 +1,137 @@
+name: Fork Auto-Sync & Rebase
+
+on:
+  schedule:
+    # Tous les jours à 04:00 UTC
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+env:
+  UPSTREAM_REPO: https://github.com/pear-devs/pear-desktop.git
+  UPSTREAM_BRANCH: master
+  # Seuil à partir duquel une alerte est ouverte pour vérifier manuellement
+  MAX_UPSTREAM_COMMITS: '30'
+
+jobs:
+  auto-sync:
+    if: github.repository == 'Ascol57/pear-desktop'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "${UPSTREAM_REPO}" 2>/dev/null || git remote set-url upstream "${UPSTREAM_REPO}"
+          git fetch --prune upstream "${UPSTREAM_BRANCH}"
+          git fetch --prune origin
+
+      - name: Rebase master and feature branches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Ensure label exists
+          gh label create "auto-sync" --color "f97316" --description "Notifications de synchronisation upstream" --force || true
+
+          open_or_comment_issue() {
+            local title="$1"
+            local body="$2"
+            local existing
+            existing="$(gh issue list --state open --label auto-sync --search "\"${title}\" in:title" --json number --jq '.[0].number // empty')"
+            if [ -n "${existing}" ]; then
+              gh issue comment "${existing}" --body "${body}"
+            else
+              gh issue create --title "${title}" --body "${body}" --label "auto-sync"
+            fi
+          }
+
+          # 1. Check how far behind upstream/master we are
+          BEHIND="$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")"
+          echo "Commits upstream en attente : ${BEHIND}"
+
+          if [ "${BEHIND}" -eq 0 ]; then
+            echo "Déjà à jour avec upstream/${UPSTREAM_BRANCH}."
+            exit 0
+          fi
+
+          if [ "${BEHIND}" -ge "${MAX_UPSTREAM_COMMITS}" ]; then
+            COMMITS="$(git log --oneline -n 20 "HEAD..upstream/${UPSTREAM_BRANCH}")"
+            open_or_comment_issue \
+              "[Auto-Sync] Trop de changements upstream (${BEHIND} commits)" \
+              "Le projet original \`pear-devs/pear-desktop\` a reçu **${BEHIND} nouveaux commits** (seuil configuré : ${MAX_UPSTREAM_COMMITS}).
+
+          Une vérification / rework manuel est recommandé avant de merger dans tes branches.
+
+          \`\`\`text
+          ${COMMITS}
+          \`\`\`"
+          fi
+
+          # 2. Rebase master (keeping fork workflows)
+          if git rebase "upstream/${UPSTREAM_BRANCH}"; then
+            git push --force-with-lease origin master
+            echo "master rebasée avec succès."
+          else
+            git rebase --abort || true
+            open_or_comment_issue \
+              "[Auto-Sync] Conflit lors du rebase de master" \
+              "Le rebase automatique de \`master\` sur \`upstream/${UPSTREAM_BRANCH}\` a rencontré un conflit (${BEHIND} commits upstream). Merci de résoudre manuellement."
+            exit 0
+          fi
+
+          # 3. Rebase each module branch
+          REBASED=()
+          CONFLICTS=()
+
+          rebase_branch() {
+            local branch="$1"
+            local base="$2"
+            if ! git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then
+              echo "Branche absente, ignorée : ${branch}"
+              return 0
+            fi
+            git fetch origin "${branch}"
+            git checkout -B "${branch}" "origin/${branch}"
+            if git rebase "${base}"; then
+              git push --force-with-lease origin "${branch}"
+              REBASED+=("${branch}")
+              echo "${branch} rebasée sur ${base}."
+            else
+              local files
+              files="$(git diff --name-only --diff-filter=U | head -n 20 || true)"
+              git rebase --abort || true
+              CONFLICTS+=("${branch} (base: ${base}): ${files}")
+              echo "Conflit sur ${branch}."
+            fi
+          }
+
+          rebase_branch "feat/music-together" "upstream/${UPSTREAM_BRANCH}"
+          rebase_branch "feat/android" "upstream/${UPSTREAM_BRANCH}"
+          rebase_branch "feat/background-playback" "feat/android"
+
+          # 4. Report conflicts if any
+          if [ "${#CONFLICTS[@]}" -gt 0 ]; then
+            BODY="Des conflits ont été détectés lors du rebase automatique sur \`pear-devs/pear-desktop\` (${BEHIND} commits) :\n\n"
+            for c in "${CONFLICTS[@]}"; do
+              BODY+="- \`${c}\`\n"
+            done
+            BODY+="\nMerci de reprendre ces branches manuellement."
+            open_or_comment_issue "[Auto-Sync] Conflits de rebase détectés" "$(printf '%b' "${BODY}")"
+          fi
+
+          # 5. Trigger CI build for rebased branches
+          for b in "${REBASED[@]}"; do
+            gh workflow run "fork-build.yml" --ref "${b}" || true
+          done
