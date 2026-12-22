@@ -38,6 +38,8 @@ class PlaybackService : Service() {
         const val EXTRA_IS_PAUSED = "isPaused"
         const val EXTRA_DURATION = "duration"
         const val EXTRA_POSITION = "position"
+        const val EXTRA_USE_WAKELOCK = "useWakeLock"
+        const val EXTRA_SHOW_NOTIFICATION = "showNotification"
 
         @Volatile
         var commandListener: ((String, Long?) -> Unit)? = null
@@ -55,6 +57,8 @@ class PlaybackService : Service() {
     private var isPaused = true
     private var durationMs = 0L
     private var positionMs = 0L
+    private var useWakeLock = true
+    private var showNotification = true
 
     override fun onCreate() {
         super.onCreate()
@@ -112,6 +116,8 @@ class PlaybackService : Service() {
                     isPaused = intent.getBooleanExtra(EXTRA_IS_PAUSED, isPaused)
                     durationMs = intent.getLongExtra(EXTRA_DURATION, durationMs)
                     positionMs = intent.getLongExtra(EXTRA_POSITION, positionMs)
+                    useWakeLock = intent.getBooleanExtra(EXTRA_USE_WAKELOCK, useWakeLock)
+                    showNotification = intent.getBooleanExtra(EXTRA_SHOW_NOTIFICATION, showNotification)
 
                     if (newArt.isNotBlank() && newArt != currentArtworkUrl) {
                         currentArtworkUrl = newArt
@@ -119,8 +125,12 @@ class PlaybackService : Service() {
                     }
                 }
                 updateMediaSession()
-                if (!isPaused) acquireWakeLock() else releaseWakeLock()
-                startForeground(NOTIFICATION_ID, buildNotification())
+                if (!isPaused && useWakeLock) acquireWakeLock() else releaseWakeLock()
+                if (showNotification) {
+                    startForeground(NOTIFICATION_ID, buildNotification())
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
             }
         }
         return START_STICKY
